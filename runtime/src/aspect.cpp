@@ -5,6 +5,8 @@
 // and setTvSize recomputes them (then dMeter2Info_onWide2D, 02A387B4, as onWide does); the screen-shaped render
 // targets get as much wider or taller (gfx/metal_surfaces.mm), so the game draws the new shape and lays out its
 // HUD to its edges.
+#include "dds_layout.h"
+#include "dds_front.h"
 #include "aspect.h"
 
 #include <algorithm>
@@ -158,6 +160,98 @@ using Saved = std::vector<std::pair<uint32_t, uint32_t>>;  // (address, word) to
 void draw_wide(Cpu* c, uint32_t pane, uint32_t ctx, uint32_t parent, Saved& saved) {
     if (ld32(ctx + 0xB8) != 0x100AA998) return f_02B34334_orig(c);  // not a J2DOrthoGraph
     const double x0 = ldf32(ctx + 0xBC), w = ldf32(ctx + 0xC4) - x0, k = aspect::kWideW / w, mid = x0 + w / 2;
+#ifdef __ANDROID__
+    const auto tag = ld64(pane+8);
+    if(tag==0x745f735f6eULL && (ld64(parent+8)==0x6e5f616c6cULL || ld64(parent+8)==0x696e666f5f6eULL)){
+        dds::prompt=true;
+        if(dds::dual.load()) return;
+    }
+    if (g_screen==kGamePad && tag==0x4672616d653031ULL && ld64(parent+8)==0x6e5f62617365ULL)
+        dds::layout |= dds::Inventory; // Frame01
+    if (tag==0x775f73656c5f3030ULL && ld8(pane+0xa8) && ld8(parent+0xa8)) dds::layout |= dds::File;
+    if (g_screen==kGamePad && tag==0x6d61707370616365ULL) dds::layout|=dds::Map;
+    if (tag==0x7478744c6f6f6bULL) dds::layout|=dds::Pause;
+    // Transform a complete prompt (including its shadows) around a fixed
+    // point in J2D screen coordinates. Restore the parent before its siblings.
+    constexpr auto id=[](const char* name) {
+        uint64_t value=0;
+        while(*name) value=(value<<8)|uint8_t(*name++);
+        return value;
+    };
+    auto scaleGroup=[&](float zoom,float x,float y,float dy=0.f) {
+        for(int row=0;row<2;++row) for(int col=0;col<4;++col) {
+            const auto addr=parent+0x78+row*16+col*4;
+            saved.push_back({addr,ld32(addr)});
+            const float anchor=col==3?(row?y:x):0.f;
+            stf32(addr,anchor+(ldf32(addr)-anchor)*zoom+(row && col==3?dy:0.f));
+        }
+    };
+    if(g_screen==kMenu && ld64(parent+8)==id("ROOT")) {
+        if(tag==id("txtLook")) scaleGroup(1.55f,304,426,-6);
+        if(tag==id("txtPausb") || tag==id("txtPause")) scaleGroup(1.35f,304,223);
+        if(tag==id("bg_blac1") || tag==id("bg_blac2")) scaleGroup(1.30f,304,222);
+    }
+    // The region header can precede the map root that sets TvMenu.
+    if(g_screen==kMenu && tag==id("name_n") && ld64(parent+8)==id("n_all1"))
+        scaleGroup(1.12f,62,38);
+    if(g_screen==kMenu && (dds::layout & dds::TvMenu)) {
+        const auto group=ld64(parent+8);
+        if(tag==id("n_ab") && group==id("n_all2")) scaleGroup(1.22f,650,26);
+        if((tag==id("cont_tn1") && group==id("n_all1")) || (tag==id("PICT_001") && group==id("ROOT"))) scaleGroup(1.25f,-73,420);
+        if(tag==id("title_n") && group==id("n_all")) scaleGroup(1.14f,62,38);
+        if(group==id("sa_op_n")) {
+            if(tag==id("save_n")) scaleGroup(1.18f,61,416);
+            if(tag==id("option_n")) scaleGroup(1.18f,545,416);
+        }
+        if(tag==id("itemn_n")) scaleGroup(1.18f,426,290);
+        if(tag==id("infotxtn")) scaleGroup(1.15f,426,317);
+    }
+    // bg_black is the centred 628x468 pause veil. Extend only the solid background.
+    if (tag==0x62675f626c61636bULL && ld64(parent+8)==0x524f4f54ULL) {
+        for(int i=0;i<3;i++){
+            auto addr=pane+0x58+4*i;
+            saved.push_back({addr,ld32(addr)});
+            stf32(addr,ldf32(addr)*1.15f);
+        }
+    }
+    if (tag == 0x775f73656c5f3033ULL && ld64(parent+8)==0x775f73656c616c6cULL) return; // w_sel_03 under w_selall
+    // Offset the action label groups (abtn_n/bbtn_n) in screen coordinates
+    // after the HUD scale, including each outline and shadow pass.
+    if(g_screen==kHud && (tag==0x6162746e5f6eULL || tag==0x6262746e5f6eULL)
+        && ld64(parent+8)==0x636f6e745f6eULL) {
+        for(unsigned offset:{0x84u,0x94u}){
+            auto addr=parent+offset;
+            saved.push_back({addr,ld32(addr)});
+            stf32(addr,ldf32(addr)+(offset==0x84u?10.5:-5.5));
+        }
+    }
+    // The button diamond, action text and transient flash are separate trees.
+    // Only the action-button callers of the shared pika_n effect use the
+    // top-right HUD anchor. Other users (e.g. hearts) keep their own layout.
+    bool buttonFlash=false;
+    if (g_screen==kHud && tag==0x70696b615f6eULL && ld64(parent+8)==0x524f4f54ULL) {
+        uint32_t sp=c->r[1];
+        for(int i=0;i<8 && (sp=ld32(sp));++i) {
+            const uint32_t lr=ld32(sp+4);
+            if(lr>=0x02A31624 && lr<=0x02A3195C) { buttonFlash=true; break; }
+        }
+    }
+    const bool buttons=tag==0x636f6e745f6eULL || buttonFlash;
+    if (g_screen==kHud && (buttons || ld64(parent+8)==0x6e5f62617365ULL)) { // n_base
+        if(buttons && (dds::layout & dds::Pause)) return;
+        const bool wallet=tag==0x725f6b5f6eULL;
+        if (buttons || wallet || tag==0x68656172745f6eULL || tag==0x6a756a695f6eULL || tag==0x6d616769635f6eULL) {
+            // Scale each subtree about its screen corner, restoring the parent before the next sibling.
+            const double anchors[]={float(buttons||wallet ? x0+w:x0),ldf32(ctx+(wallet?0xC8:0xC0))};
+            for(int row=0;row<2;row++) for(int col=0;col<4;col++){
+                const auto addr=parent+0x78+16*row+4*col;
+                saved.push_back({addr,ld32(addr)});
+                const float a=col==3?anchors[row]:0.f;
+                stf32(addr,a+(ldf32(addr)-a)*1.24f);
+            }
+        }
+    }
+#endif
     if (k > 0.999 || g_screen == kGamePad) return f_02B34334_orig(c);
     const uint32_t kind = ld32(pane + 4) >> 8;
     const bool text = kind == 0x544258;  // 'TBX'
@@ -234,12 +328,25 @@ void draw_wide(Cpu* c, uint32_t pane, uint32_t ctx, uint32_t parent, Saved& save
 extern "C" void hook_02B34334(Cpu* c) {
     const uint32_t pane = c->r[3], ctx = c->r[4], parent = parent_of(pane);
     Saved saved;
+#ifdef __ANDROID__
+    // Do not blend incoming and outgoing slot transforms together.
+    if((dds::front.load(std::memory_order_relaxed)&15)!=3)
+#endif
     interp::blend_pane(pane, saved);  // between the last two steps on hold passes (interp.cpp); a root's alpha fades whole screens
     if (!parent) {  // a screen's root
         if (ld32(ctx + 0xB8) != 0x100AA998) f_02B34334_orig(c);  // not a J2DOrthoGraph
         else {
             const int outer = g_screen;
             g_screen = screen_of(c->r[1]);
+#ifdef __ANDROID__
+            if(g_screen==kMenu) {
+                const uint32_t caller=ld32(ld32(c->r[1])+4);
+                if(caller==0x029B6860 || caller==0x029B1298) dds::collection=true;
+                // Field map and collection screens (including their transitions).
+                if(caller==0x029DF458 || caller==0x029DF46C || caller==0x029E5840 ||
+                   caller==0x029B6860 || caller==0x029B1298) dds::layout|=dds::TvMenu;
+            }
+#endif
             if (g_screen != kGamePad) g_tv_screens[pane] = g_screen;
             f_02B34334_orig(c);
             g_screen = outer;

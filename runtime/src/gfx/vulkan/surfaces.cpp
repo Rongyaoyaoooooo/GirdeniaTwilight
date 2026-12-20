@@ -160,6 +160,9 @@ static float target_scale(const Surface* s) {
     uint32_t width,height;
     if(!s->fmt.compressed&&s->mips==1&&mods::cemu::texture_extent(s->width,s->height,s->format,s->slices,s->tileMode,width,height))return 1.0f;
     if (s->fmt.compressed || s->mips > 1) return 1.0f;
+#ifdef __ANDROID__
+    if (s->width==1920 && s->height==1080 && s->slices==1 && !getenv("TPHD_DDS_NATIVE")) return 2.0f/3.0f;
+#endif
     static const float shadow = getenv("TPHD_SHADOW_SCALE") ? parse_scale(getenv("TPHD_SHADOW_SCALE"))
                                 : getenv("TPHD_SHADOW_FIX") && *getenv("TPHD_SHADOW_FIX") && *getenv("TPHD_SHADOW_FIX") != '0' ? 1.0f : 0.0f;
     if (shadow && s->isDepth && s->slices > 1) return shadow;

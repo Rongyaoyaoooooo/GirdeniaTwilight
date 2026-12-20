@@ -510,6 +510,31 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
     shader.descriptorRanks = make_descriptor_rank_plan(shader.mapping, *shader.dec);
     shader.uniforms = output.uniformOffsetsVK;
     shader.glsl = shader.dec->strBuf_shaderSource->c_str();
+#ifdef __ANDROID__
+    // TP HD's projected actor mask. The fourth projective coordinate and
+    // xyz of the pixel constant are unused by this shader pair.
+    if(vertex && base==0x9cd65ffba7baabc3ull && shader.glsl.find("passParameterSem2 = vec4(R2f.")!=std::string::npos) {
+        const auto pos=shader.glsl.rfind('}');
+        if(pos!=std::string::npos) {
+            shader.glsl.insert(pos,"passParameterSem2.w = R1f.y;\n");
+            shader.ddsShadowReceiver=true;
+        }
+    }
+    if(!vertex && base==0x1fb9738d6b29daf2ull) {
+        auto pos=shader.glsl.find("// export",shader.glsl.find("R2f.w = (texture(textureUnitPS0, vec2(R1f.x,R1f.y)).x)"));
+        if(pos!=std::string::npos) {
+            shader.glsl.insert(pos,R"glsl(
+            vec3 caster = intBitsToFloat(uf_remappedPS[0].xyz);
+            if(caster.z != 0.0) {
+                float rise = passParameterSem2.w - caster.x;
+                float projectedHeight = max(0.0, (R1f.y - caster.y) * caster.z);
+                R3f.w *= 1.0 - smoothstep(32.0, 50.0, rise - projectedHeight);
+            }
+            )glsl");
+            shader.ddsShadowReceiver=true;
+        }
+    }
+#endif
     if (options.areaSampledTextures && ::gfx::area_sample::rewrite(shader.glsl, options.areaSampledTextures, false) <= 0)
         fprintf(stderr, "[vulkan] pixel shader %08X: area-sampled taps not applied\n", address);
     if (vertex) {
@@ -530,7 +555,7 @@ bool decompile(Shader& shader, const uint32_t* regs, bool vertex, LatteFetchShad
             bool accepted=!replacement.empty()&&!original.empty()&&
                 mods::cemu::compatible_shader_interface(original,replacement,error);
             if(accepted && key_verify_rate()) shader.translatedGlsl=shader.glsl;
-            if(accepted)shader.glsl=std::move(custom);
+            if(accepted) { shader.glsl=std::move(custom); shader.ddsShadowReceiver=false; }
             if(error.empty()&&!accepted)error=originalError.empty()?"Shader compilation failed":originalError;
             mods::cemu::report_shader(packBase,packAux,vertex,accepted,error);
             fprintf(stderr,"[cemu-pack] %016llx_%016llx_%s %s%s\n",

@@ -39,3 +39,18 @@ headstart.bin
 *.tsv
 # local coordination board
 /task.md
+
+# Android local products, private menu inputs and signing keys
+*.apk
+*.idsig
+*.jks
+*.keystore
+*.p12
+*.cci
+*.btsnd
+*.ttf
+*.rpx
+/android/local/
+/android/banner/*.png
+/android/banner/*.raw
+/android/banner/*.bin

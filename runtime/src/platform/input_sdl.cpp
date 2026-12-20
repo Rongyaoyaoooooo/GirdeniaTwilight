@@ -24,6 +24,9 @@
 #include <set>
 #include <thread>
 #include <vector>
+#ifdef __ANDROID__
+#include <jni.h>
+#endif
 namespace render { uint64_t frame_count(); }
 namespace gfxvk { bool graphics_hotkey(char key, bool activate); void request_capture(); }
 namespace ax { void start_sound_trace(const char* path, double seconds); }
@@ -215,12 +218,47 @@ static void rumble_all_locked(Uint16 level,Uint32 ms){
   sent=level;
  }
 }
+#ifdef __ANDROID__
+static void device_rumble(float strength){
+ static bool running=false;
+ static Uint64 next=0;
+ if(strength<=0 && !running)return;
+ auto now=SDL_GetTicks();
+ if(strength>0 && running && now<next)return;
+ JNIEnv *env=(JNIEnv*)SDL_GetAndroidJNIEnv();
+ if(!env)return;
+ jobject activity=(jobject)SDL_GetAndroidActivity();
+ if(!activity)return;
+ jclass cls=env->GetObjectClass(activity);
+ jmethodID call=env->GetMethodID(cls,"rumble","(I)V");
+ if(call)env->CallVoidMethod(activity,call,jint(std::clamp(strength,0.f,1.f)*255));
+ if(env->ExceptionCheck()){env->ExceptionDescribe();env->ExceptionClear();}
+ env->DeleteLocalRef(cls);
+ env->DeleteLocalRef(activity);
+ running=strength>0;next=now+75;
+}
+#endif
 static void apply_rumble(){
  g_rumble_update_ms=SDL_GetTicks();
- if(g_rumble_controllers.empty()||g_rumble_quit)return;  // no controller with a motor: nothing to do
+ if(g_rumble_quit)return;
+#ifndef __ANDROID__
+ if(g_rumble_controllers.empty())return;
+#endif  // no controller with a motor: nothing to do
  // the share of "on" over the next host frame (the motor spins up and down slower than that)
+#ifdef __ANDROID__
+ static bool probe=getenv("TPHD_DDS_MOTOR_TEST")!=nullptr;
+ if(probe && SDL_GetTicks()>3000 && SDL_GetKeyboardFocus()){
+  const uint8_t bits[4]={255,255,255,255};
+  rumble::gamepad_pattern(0,bits,32);
+  probe=false;
+ }
+#endif
  float level=rumble::host_level(1000000/60);
  if(overlay::is_open()||!SDL_GetKeyboardFocus())level=0;  // the game cannot stop it from here
+#ifdef __ANDROID__
+ device_rumble(level);
+ if(g_rumble_controllers.empty()) return;
+#endif
  std::lock_guard lk(g_pads_mu);
  rumble_all_locked((Uint16)(std::clamp(level,0.f,1.f)*0xFFFFu),kRumbleRefreshMs);
 }
@@ -460,12 +498,22 @@ void update(){
  for(auto [id,pad]:g_controllers){
   if(!SDL_GamepadConnected(pad))continue;
   auto button=[&](SDL_GamepadButton b,int p){put(p,SDL_GetGamepadButton(pad,b)?1.f:0.f);};
+#ifdef __ANDROID__
+  // DDS sends these buttons through the Activity as soon as they arrive.
+  const bool dds=SDL_GetGamepadVendor(pad)==0x484b && SDL_GetGamepadProduct(pad)==0x1101;
+#else
+  constexpr bool dds=false;
+#endif
+  if(!dds){
   button(SDL_GAMEPAD_BUTTON_SOUTH,kPadA);button(SDL_GAMEPAD_BUTTON_EAST,kPadB);button(SDL_GAMEPAD_BUTTON_WEST,kPadX);button(SDL_GAMEPAD_BUTTON_NORTH,kPadY);
   button(SDL_GAMEPAD_BUTTON_LEFT_SHOULDER,kPadLB);button(SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER,kPadRB);
+  }
   button(SDL_GAMEPAD_BUTTON_START,kPadMenu);button(SDL_GAMEPAD_BUTTON_BACK,kPadOptions);button(SDL_GAMEPAD_BUTTON_GUIDE,kPadHome);
   button(SDL_GAMEPAD_BUTTON_LEFT_STICK,kPadL3);button(SDL_GAMEPAD_BUTTON_RIGHT_STICK,kPadR3);
   button(SDL_GAMEPAD_BUTTON_DPAD_UP,kPadDUp);button(SDL_GAMEPAD_BUTTON_DPAD_DOWN,kPadDDown);button(SDL_GAMEPAD_BUTTON_DPAD_LEFT,kPadDLeft);button(SDL_GAMEPAD_BUTTON_DPAD_RIGHT,kPadDRight);
+  if(!dds){
   put(kPadLT,std::max(0.f,SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_LEFT_TRIGGER)/32767.f));put(kPadRT,std::max(0.f,SDL_GetGamepadAxis(pad,SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)/32767.f));
+  }
   auto stick=[&](SDL_GamepadAxis ax,SDL_GamepadAxis ay,int up,int down,int left,int right){float x=SDL_GetGamepadAxis(pad,ax)/32768.f,y=SDL_GetGamepadAxis(pad,ay)/32768.f;put(right,std::max(x,0.f));put(left,std::max(-x,0.f));put(up,std::max(-y,0.f));put(down,std::max(y,0.f));};
   stick(SDL_GAMEPAD_AXIS_LEFTX,SDL_GAMEPAD_AXIS_LEFTY,kPadLSUp,kPadLSDown,kPadLSLeft,kPadLSRight);stick(SDL_GAMEPAD_AXIS_RIGHTX,SDL_GAMEPAD_AXIS_RIGHTY,kPadRSUp,kPadRSDown,kPadRSLeft,kPadRSRight);
  }

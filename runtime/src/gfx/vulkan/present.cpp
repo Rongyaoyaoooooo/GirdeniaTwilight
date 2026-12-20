@@ -1,4 +1,5 @@
 // Shader presentation matches Metal's source-grid FXAA and scaling filters.
+#include "dds_layout.h"
 #include "present.h"
 #include "backend.h"
 #include "shaders.h"
@@ -27,7 +28,7 @@ const char* fragmentSource = R"glsl(#version 450
 layout(set=0,binding=0) uniform sampler2D image;
 layout(location=0) in vec2 uv;
 layout(location=0) out vec4 result;
-layout(push_constant) uniform Params { int aa; int conv; float sharp; float foot; float alpha; } params;
+layout(push_constant) uniform Params { int aa; int conv; float sharp; float foot; float alpha; int panel; vec2 canvas; vec4 rect; } params;
 float luma(vec3 c) { return dot(c,vec3(0.299,0.587,0.114)); }
 vec3 fxaa(vec2 at) {
  vec2 rcp=1.0/vec2(textureSize(image,0));
@@ -52,6 +53,20 @@ vec3 toSrgb(vec3 c) {
 }
 void main() {
  vec2 size=vec2(textureSize(image,0)),at=uv;
+ // The field map and collection use a centred 16:9 canvas. Reflect
+ // only the dark outer background into the remaining overscan margin.
+ // Compress only the unlabelled gap between the title and A/B artwork.
+ if(params.panel==7 || params.panel==8) {
+  float endX=params.panel==7?675.:745.;
+  float startX=627.;
+  if(at.x*960.>startX) at.x=mix(startX,808.,(at.x*960.-startX)/(endX-startX))/960.;
+ }
+ if(params.panel==-1) {
+  float edge=params.canvas.x;
+  // Sample only half the margin depth so enlarged button frames never repeat.
+  float boundary=clamp(at.y,edge,1.-edge);
+  at.y=boundary+.5*(boundary-at.y);
+ }
  if(params.sharp>1.0) {
   vec2 t=at*size-0.5,i=floor(t),f=t-i;
   f=clamp((f-0.5)*params.sharp+0.5,0.0,1.0);at=(i+f+0.5)/size;
@@ -65,7 +80,35 @@ void main() {
  }else c=texture(image,at).rgb;
  if(params.conv==1)c=toLinear(clamp(c,0.0,1.0));
  else if(params.conv==2)c=toSrgb(clamp(c,0.0,1.0));
- result=vec4(c,params.alpha);
+ if(params.panel>0) {
+  vec2 pos=gl_FragCoord.xy/params.canvas;
+  float vignette=clamp(1.0-2.3*dot(pos-.5,pos-.5),0.,1.);
+  float grain=fract(52.982*fract(dot(floor(gl_FragCoord.xy),vec2(.06711,.00584))))-.5;
+  vec3 paper=vec3(.052,.044,.029)+vec3(.105,.088,.050)*vignette+grain*.016;
+  float rule=min(abs(pos.y-.139),abs(pos.y-.903));
+  if(rule<.0015)paper+=vec3(.30,.245,.125)*sin(pos.x*3.14159);
+  if(params.panel==1)c=paper;
+  else {
+   vec2 edge=min(pos-params.rect.xy,params.rect.zw-pos)*params.canvas;
+   float opacity=smoothstep(0.,6.,min(edge.x,edge.y));
+   if(params.panel>=6) {
+    opacity=1.;
+   } else if(params.panel==5) {
+    // Keep the footer on continuous paper across the two prompt scales.
+    c=max(paper,c);
+   } else if(params.panel>=3){
+    // The Wii U inventory paints one gold wash across all the equipped slots.
+    // Clip that wash outside each frame after spacing the cells apart.
+    vec2 d=abs((pos-(params.rect.xy+params.rect.zw)*.5)*vec2(960.,720.)-vec2(0.,0.));
+    float dist=params.panel==4?length(d):max(max(d.x,d.y),.56*(d.x+d.y));
+    opacity*=1.-smoothstep(47.,50.,dist);
+   }
+   c=mix(paper,c,opacity);
+  }
+ }
+ // Fade the entire lower composition, including the generated background.
+ if(params.panel>0 || params.panel==-2) c*=params.alpha;
+ result=vec4(c,(params.panel>0 || params.panel==-2)?1.:params.alpha);
 }
 )glsl";
 // a filled rectangle (GamePad overlay frame)
@@ -76,8 +119,8 @@ layout(push_constant) uniform Params { vec4 color; } params;
 void main() { result=params.color; }
 )glsl";
 struct PresentRect { float x,y,width,height,scale; };
-struct PresentParams { int32_t aa,conv; float sharp,foot; float alpha=1,pad[3]{}; };
-static_assert(sizeof(PresentParams)==32);
+struct PresentParams { int32_t aa,conv; float sharp,foot; float alpha=1; int32_t panel=0; float canvas[2]{},rect[4]{}; };
+static_assert(sizeof(PresentParams)==48);
 PresentRect present_rect(VkExtent3D source,VkExtent2D target,int filter) {
  float scale=std::min(float(target.width)/source.width,float(target.height)/source.height);
  if(filter==2&&scale>=1)scale=std::floor(scale+1e-3f);
@@ -271,7 +314,46 @@ void compose(VkImage image,VkImageView view,VkImageLayout& layout,VkExtent2D ext
   // scan values held in a UNORM image. sRGB targets encode shader linear output.
   const bool sourceLinear=q.sourceLinear||srgb_format(q.image->fmt.pixel);
   auto params=present_params(fxaa&&linear,filter,scale,sourceLinear,targetLinear);params.alpha=q.alpha;
-  vkCmdPushConstants(cmd,resources.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(params),&params);vkCmdDraw(cmd,3,1,0,0);
+#ifdef __ANDROID__
+  if(q.image==R.tv.scan.get() && (dds::layout&dds::RetainedTV)) {
+   params.panel=-2;
+   // Native live frames already include the first part of the fade.
+   const float base=dds::tvBase(dds::layout);
+   params.alpha=std::min(1.f,(255.f-dds::fade(dds::layout))/std::max(1.f,255.f-base));
+  } else if(q.image==R.tv.scan.get() && (dds::layout&dds::TvMenu)) {
+   params.panel=-1;
+   params.canvas[0]=.5f*(1.f-aspect::game()*9.f/16.f)+.0025f;
+  }
+#endif
+  vkCmdPushConstants(cmd,resources.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(params),&params);
+#ifdef __ANDROID__
+  if(q.image==R.drc.scan.get() && q.box.h==float(extent.height) && q.box.w==float(extent.width)) {
+   float sx=extent.width/960.f,sy=extent.height/720.f;
+   params.canvas[0]=extent.width;params.canvas[1]=extent.height;
+   params.alpha=(dds::layout&dds::Black)?0.f:1.f-dds::fade(dds::layout)/255.f;
+   params.panel=1;
+   auto draw=[&]{
+    vkCmdPushConstants(cmd,resources.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(params),&params);
+    vkCmdDraw(cmd,3,1,0,0);
+   };
+   draw();
+   dds::compose(dds::layout,[&](dds::Widget w){
+    int l=std::max(0,int(std::round(w.left*sx))),t=std::max(0,int(std::round(w.top*sy)));
+    int r=std::min(int(extent.width),int(std::round((w.left+w.w*w.scale)*sx)));
+    int b=std::min(int(extent.height),int(std::round((w.top+w.h*w.scale)*sy)));
+    if(r<=l||b<=t)return;
+    params.panel=w.style;
+    params.rect[0]=w.left/960;params.rect[1]=w.top/720;
+    params.rect[2]=(w.left+w.w*w.scale)/960;params.rect[3]=(w.top+w.h*w.scale)/720;
+    VkViewport v{(w.left-w.x*w.scale)*sx,(w.top-w.y*w.scale)*sy,960*w.scale*sx,540*w.scale*sy,0,1};
+    VkRect2D clip{{l,t},{uint32_t(r-l),uint32_t(b-t)}};
+    vkCmdSetScissor(cmd,0,1,&clip);vkCmdSetViewport(cmd,0,1,&v);draw();
+   });
+   vkCmdSetScissor(cmd,0,1,&scissor);
+   continue;
+  }
+#endif
+  vkCmdDraw(cmd,3,1,0,0);
  }
  if(overlay)overlay_draw(overlay,cmd,format,extent,targetLinear);  // settings overlay on top
  vkCmdEndRendering(cmd);
@@ -294,7 +376,11 @@ std::vector<ComposeQuad> screen_quads(Screen& screen,VkExtent2D target,int& filt
   filter=currentPlan->filter;
   if(&screen==&R.drc) {
    ComposeQuad q;q.image=R.drc.scan.get();q.sourceLinear=R.drc.srgb.load();
+#ifdef __ANDROID__
+   q.box={0,0,float(target.width),float(target.height)};
+#else
    q.box=gfx::display_layout(float(target.width),float(target.height),float(q.image->extent.width),float(q.image->extent.height));
+#endif
    quads.push_back(q);return quads;
   }
   gfx::PresentPlan p=*currentPlan;
@@ -302,7 +388,12 @@ std::vector<ComposeQuad> screen_quads(Screen& screen,VkExtent2D target,int& filt
   if(p.dw!=float(target.width)||p.dh!=float(target.height))
    p=gfx::display_plan_for(p,float(target.width),float(target.height),float(screen.scan->extent.width),float(screen.scan->extent.height),
                           drc?float(drc->extent.width):0,drc?float(drc->extent.height):0);
-  ComposeQuad tv;tv.image=screen.scan.get();tv.sourceLinear=screen.srgb.load();tv.box=p.tv;quads.push_back(tv);
+  ComposeQuad tv;tv.image=screen.scan.get();tv.sourceLinear=screen.srgb.load();tv.box=p.tv;
+#ifdef __ANDROID__
+  tv.box={0,0,float(target.width),float(target.height)};
+  if(dds::layout & dds::Title){tv.box.h*=478.f/448;tv.box.y=(target.height-tv.box.h)*.5f;}
+#endif
+  quads.push_back(tv);
   if(aspect::full_menu()) {
    // black beside a full-screen menu drawn at 16:9 in a wider picture (aspect.cpp), not the game world, as
    // the Metal renderer (display.mm)

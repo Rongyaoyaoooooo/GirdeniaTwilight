@@ -1557,7 +1557,8 @@ VkImageView feedback_view(Surface *source, const uint32_t *textureWords,
 StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
                           VkDescriptorSetLayout layout, bool dynamicUniforms, float sx, float sy,
                           const std::array<Surface *, 8> &colors,
-                          Surface *depth, FeedbackStatsProbe* feedbackProbe) {
+                          Surface *depth, FeedbackStatsProbe* feedbackProbe,
+                          std::array<float,3>& caster) {
   StageResources out;
   auto &m = sh->mapping;
   // Descriptor info pointers must remain stable until this stage's one update.
@@ -1657,6 +1658,26 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
   if (m.uniformVarsBufferBindingPoint >= 0) {
     const size_t capacity=preparation_stats_enabled()?supportUniforms.capacity():0;
     vk::pack_uniforms_into(r, *sh, supportUniforms, sx, sy);
+#ifdef __ANDROID__
+    // Row 10 projects world coordinates onto the mask's V axis. Invert
+    // its vertical component at the player's feet to estimate the height
+    // casting each texel. A ledge above that point cannot receive it.
+    if(sh->ddsShadowReceiver && sh->vertex && sh->uniforms.offset_remapped>=0 &&
+       size_t(sh->uniforms.offset_remapped)+192<=supportUniforms.size()) {
+        const uint32_t link=ld32(0x1014B5B0);
+        if(link && link<0xfffff000u) {
+            float v[4],q[4];
+            const auto* rows=supportUniforms.data()+sh->uniforms.offset_remapped;
+            memcpy(v,rows+160,16);
+            memcpy(q,rows+176,16);
+            const float y=ldf32(link+0x4D4);
+            const float footV=v[0]*ldf32(link+0x4D0)+v[1]*y+v[2]*ldf32(link+0x4D8)+v[3];
+            if(q[0]==0 && q[1]==0 && q[2]==0 && q[3]==1 && std::abs(v[1])>1e-5f &&
+               footV>0 && footV<1 && std::isfinite(y))
+                caster={y,footV,1.f/v[1]};
+        }
+    }
+#endif
     if(preparation_stats_enabled()) {
       ++R.cpuPreparation.packCalls;
       R.cpuPreparation.packBytes+=supportUniforms.size();
@@ -1693,6 +1714,14 @@ StageResources bind_stage(const uint32_t *r, vk::Shader *sh,
     if (!s)
       throw std::runtime_error("missing sampled texture");
     upload_surface(s);
+#ifdef __ANDROID__
+    if(sh->ddsShadowReceiver && !sh->vertex && unit==0 && sh->uniforms.offset_remapped>=0 &&
+       size_t(sh->uniforms.offset_remapped)+16<=supportUniforms.size()) {
+        // The smaller NPC atlas uses the same program. Leave it unchanged.
+        if(s->width!=384 || s->height!=384 || !s->gpuWritten) caster={};
+        memcpy(supportUniforms.data()+sh->uniforms.offset_remapped,caster.data(),12);
+    }
+#endif
     int scaleOffset = sh->uniforms.offset_texScale[unit];
     if (scaleOffset >= 0 && size_t(scaleOffset) + 8 <= supportUniforms.size()) {
       const float scale[] = {s->sx, s->sy};
@@ -2028,8 +2057,9 @@ void draw(const uint32_t *r, uint32_t prim, uint32_t count, uint32_t indexType,
   if(vertex_window_stats_enabled()) report_vertex_window_stats();
   FeedbackStatsProbe feedbackProbe;
   auto* probe=feedback_stats_enabled()?&feedbackProbe:nullptr;
-  auto vres = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, sx, sy, colors, depth, probe);
-  auto pres = bind_stage(r, ps, p.sets[1], p.dynamicUniforms, sx, sy, colors, depth, probe);
+  std::array<float,3> caster{};
+  auto vres = bind_stage(r, vs, p.sets[0], p.dynamicUniforms, sx, sy, colors, depth, probe, caster);
+  auto pres = bind_stage(r, ps, p.sets[1], p.dynamicUniforms, sx, sy, colors, depth, probe, caster);
   // Texture uploads, feedback copies, and sampling transitions above may have
   // ended the previous pass. Reuse only its exact active attachment set.
   bool reusePass = R.rendering && R.passTracked && R.passColors == colors &&

@@ -23,6 +23,7 @@
 
 #include "amiibo.h"
 #include "aspect.h"
+#include "dds_layout.h"
 #include "gx2/gx2.h"
 #include "interp.h"
 #include "mods/builtin.h"
@@ -90,6 +91,8 @@ int vsync_rate() { return g_on ? frames_per_step() / 2 : 1; }
 // logic steps so far (test scenarios and profiles run on game time): one per logic pass's swap
 static std::atomic<uint64_t> g_steps{0};
 uint64_t logic_steps() { return g_steps.load(std::memory_order_relaxed); }
+bool is_hold() { return g_hold; }
+bool end_of_step() { return g_phase==g_n; }
 void step_done() {  // GX2SwapScanBuffers, game thread
     if (!g_hold) mods::packages::frame(++g_steps);
 }
@@ -283,6 +286,9 @@ static void draw_camera(Cpu* c) {
     stf32(v + kTrim, cur.trim);
 }
 extern "C" void hook_028E13CC(Cpu* c) {  // the built-in mod "no-bars" draws with no trim, the cutscene bars' height
+#ifdef __ANDROID__
+    dds::outgoing.camera=true;
+#endif
     const uint32_t v = c->r[3] + interp::kTrim, trim = ld32(v);
     if (mods::photo::active()) {  // photo mode (mods/photo.cpp): its own eye and center, no bars; the game's put back
         const uint32_t cam = c->r[3];

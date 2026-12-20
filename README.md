@@ -1,3 +1,17 @@
+# GirdeniaTwilight
+
+《塞尔达传说 黄昏公主 HD》RG DDS 双屏 Android 移植。基于 [0r1as 的 Vulkan 版本](https://github.com/0r1as/Twilight-Princess-HD-Recomp/tree/linux)，使用 SDL3 和 Vulkan，目标设备为 Android 13 及以上的 ARM64 双屏掌机。
+
+**[Android 构建与运行](android/README.md) · [可选的 3DS Launcher 入口](android/banner/README.md)**
+
+DDS31 保留 30 Hz 游戏逻辑，默认插值到 60 Hz。上屏显示游戏场景，下屏使用 4∶3 触控布局。支持双屏选档、收藏品预览、陀螺仪瞄准和震动。桌面入口可显示分层动画标题，并支持从 HOME 挂起和恢复。
+
+仓库只提供移植源码和构建工具。请自行准备兼容的游戏文件、中文资源和字体。当前中文界面工具依赖特定字库，完整流程尚未通关验证。
+
+Android development lives on the **android** branch. See the [Android guide](android/README.md) for the RG DDS build. The original desktop documentation follows.
+
+---
+
 # Twilight Princess HD: Recompiled
 
 A static recompilation of The Legend of Zelda: Twilight Princess HD (Wii U, USA disc, Rev 2) into a

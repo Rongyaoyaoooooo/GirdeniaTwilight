@@ -1,3 +1,8 @@
+#include "dds_layout.h"
+#include "dds_front.h"
+extern "C" void dds_file_cursor(unsigned slot,unsigned state) {
+    dds::selection.store((slot<3?slot:0)|(state<<8));
+}
 #include "../platform/host.h"
 #ifdef __APPLE__
 #include <pthread/qos.h>
@@ -28,6 +33,7 @@
 #include "platform/perf_hint.h"
 #include "render_prof.h"
 
+namespace interp { uint32_t fader(); bool is_hold(); bool end_of_step(); }
 using namespace Latte;
 
 namespace gx2 {
@@ -463,6 +469,9 @@ static void execute_op(Op op, const uint32* p, uint32 n) {
         break;
     case OP_SWAP:
         if (n) render::set_frame_aspect(gx2::bitsf(p[0]));  // aspect ratio from the next frame on (aspect.cpp)
+#ifdef __ANDROID__
+        dds::layout=n>=3?p[2]:0;
+#endif
         render::swap();
         break;
     case OP_SETUP_CONTEXT:
@@ -707,6 +716,14 @@ static void copy_surface(Cpu* c, uint32 src, uint32 srcMip, uint32 srcSlice, uin
     // OSBlockMoves it back and frees it at once; executed later on the render thread, the copy
     // wrote into the freed memory after the heap had reused it (boot crash: agl shader program
     // array 21EFE28C, program 0's +0x7c zeroed). Not for display lists (they run when called).
+#ifdef __ANDROID__
+    // Only the persistent scene-color pair. Both images stay GPU-owned and
+    // their consumers are ordered after OP_COPY_SURFACE on the same queue.
+    static const bool syncScene = getenv("TPHD_DDS_SYNC_SCENE") != nullptr;
+    if (!syncScene && !t_rec.start && c->lr == 0x02BDEB0C &&
+        ld32(src+0x24)==0xF47F9000 && ld32(dst+0x24)==0xF5187000 &&
+        ld32(dst+0x20)==0x7F8000 && !(srcMip|srcSlice|dstMip|dstSlice)) return;
+#endif
     if (!t_rec.start) {
         BlockingScope b;
         render_sync(kSyncCopySurface);
@@ -737,6 +754,11 @@ HLE(gx2, GX2CopySurfaceEx) {
     }
 }
 HLE(gx2, GX2CopyColorBufferToScanBuffer) {
+#ifdef __ANDROID__
+    const auto f=interp::fader();
+    if(f && ld32(f)==3 && dds::outgoing.retain(3,arg(c,1)==4,
+            dds::liveScan(ld16(f+4),ld16(f+6),ld8(f+11)))) return;
+#endif
     std::vector<uint32> p;
     put_struct(p, arg(c, 0), kColorBufferWords);
     p.push_back(arg(c, 1));
@@ -774,7 +796,61 @@ HLE(gx2, GX2SwapScanBuffers) {
     uint32 ab;
     memcpy(&ab, &a, 4);
     interp::step_done();
-    emit_host(OP_SWAP, {ab, 0u});  // 0: a new logic step (render-thread profiler; no hold passes at 30 fps)
+#ifdef __ANDROID__
+    unsigned flags=dds::layout;
+    dds::layout=0;
+    static dds::StageDisplay stage;
+    const auto* name=(const char*)mem::ptr(0x1014A5E8);
+    const uint32_t f=interp::fader();
+    const unsigned phase=f?ld32(f):1;
+    const unsigned fade=f?dds::darkness(phase,ld16(f+6),ld16(f+4),ld8(f+11)):0;
+    const unsigned display=stage.resolve(*name!=0,!strncmp(name,"F_SP102",8),phase,fade);
+    const bool hold=interp::is_hold();
+    // TP HD finishes the GamePad scan at the end of the step. Its first
+    // pass can still contain a clear while the pause inventory is open.
+    static unsigned pending=0;
+    pending|=flags;
+    if(interp::end_of_step()){
+        flags=pending|display;
+        pending=0;
+    } else flags|=dds::Pending|display;
+    static bool sawPrompt=false;
+    sawPrompt|=dds::prompt;
+    dds::prompt=false;
+    if(!(flags&dds::Pending)){
+        const unsigned sel=dds::selection.load();
+        // During load the title stage lives past the last file-select draw.
+        // Its next fade-in belongs to a different scene.
+        static bool loading=false;
+        if(flags&dds::File) loading=(sel>>8)==56;
+        else if(!(flags&dds::Title) || sawPrompt) loading=false;
+        const unsigned mode=(flags&dds::File)?3:loading?5:(flags&dds::Title)?(sawPrompt?2:1):
+            !strncmp(name,"S_MV000",7)?4:dds::collection?6:0;
+        dds::collection=false;
+        const unsigned value=mode==0?0:mode|(fade<<4)|(sel<<12);
+        auto prev=dds::front.exchange(value);
+        if((prev^value)&~0xff0u && std::getenv("TPHD_TRACE_DDS"))
+            LOG("[front] %.8s mode=%u slot=%u state=%u fade=%u",name,mode,sel&255,sel>>8,fade);
+        sawPrompt=false;
+    }
+    if(flags&dds::File){
+        const unsigned state=dds::selection.load()>>8;
+        if(state<=6 || state==15 || state==16 || state==20 || state==56) flags|=dds::Records;
+    }
+    const unsigned raw=flags;
+    flags=dds::outgoing.frame(flags,phase);
+    static const bool ddsTrace=std::getenv("TPHD_TRACE_DDS")!=nullptr;
+    if(ddsTrace) {
+        static unsigned prev=~0u;
+        if((raw&~dds::Pending)!=prev) {
+            LOG("[scene] %.8s %x %u %u %x %u/%u",name,raw&255,phase,dds::fade(raw),flags&(dds::Retained|dds::RetainedTV),f?ld16(f+6):0,f?ld16(f+4):0);
+            prev=raw&~dds::Pending;
+        }
+    }
+    emit_host(OP_SWAP,{ab,unsigned(hold),flags});
+#else
+    emit_host(OP_SWAP, {ab, 0u});
+#endif
     {
         std::lock_guard<std::mutex> lk(g_flip_mutex);
         update_flips();

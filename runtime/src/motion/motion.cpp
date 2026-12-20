@@ -240,6 +240,16 @@ bool env_override() {
 void set_settings(const Settings& in) {
     Settings s = in;
     if (env_override()) s.source = source_from_id(getenv("TPHD_GYRO"));
+#ifdef __ANDROID__
+    // The overlay loads a new Settings after SDL resumes. Apply DDS tuning
+    // here so both startup paths and foreground restores use the same gain.
+    if(s.source==kController){
+        constexpr float ddsGain=2.f;
+        log_msg("[gyro] DDS controller settings received %.2f/%.2f; applying %.2f/%.2f",
+                s.tuning.sensitivity_x,s.tuning.sensitivity_y,ddsGain,ddsGain);
+        s.tuning.sensitivity_x=s.tuning.sensitivity_y=ddsGain;
+    }
+#endif
     bool restart_dsu;
     {
         std::lock_guard lk(g_mu);
@@ -390,8 +400,8 @@ VpadMotion vpad(bool repeat) {
     g_read_aim = g_read_aim + aim;
     if (g_log && g_settings.source != kOff && secs(now - g_read_log_at) >= 0.5) {
         const double span = g_read_log_at.time_since_epoch().count() ? secs(now - g_read_log_at) : 0.5;
-        log_msg("[gyro] GamePad turned %.1f right, %.1f up deg/s; aiming %d; right stick %.2f %.2f", g_read_aim.yaw * kRadToDeg / span,
-                g_read_aim.pitch * kRadToDeg / span, (int)g_aiming, g_stick_x, g_stick_y);
+        log_msg("[gyro] GamePad turned %.2f right, %.2f up deg/s; aiming %d; right stick %.2f %.2f; gain %.2f/%.2f", g_read_aim.yaw * kRadToDeg / span,
+                g_read_aim.pitch * kRadToDeg / span, (int)g_aiming, g_stick_x, g_stick_y, g_settings.tuning.sensitivity_x, g_settings.tuning.sensitivity_y);
         g_read_log_at = now;
         g_read_aim = {};
     }

@@ -4,7 +4,12 @@
 #if defined(__APPLE__) && !defined(TPHD_SDL_HOST)
 #define VK_USE_PLATFORM_METAL_EXT  // VK_EXT_metal_surface: AppKit views' CAMetalLayers
 #endif
+#include "dds_layout.h"
 #include "backend.h"
+#ifdef __ANDROID__
+#include <android/native_window_jni.h>
+#include <vulkan/vulkan_android.h>
+#endif
 #include "buffer_cache.h"
 #include "render_prof.h"
 #include "report_header.h"
@@ -845,7 +850,7 @@ void wait_idle() {
 }
 void with_autorelease_pool(void (*fn)()) { host::with_autorelease_pool(fn); }
 uint64_t frames_completed() { return R.completed.load(); }
-uint64_t frame_count() { return std::atomic_ref<uint64_t>(R.frame).load(); }
+uint64_t frame_count() { return __atomic_load_n(&R.frame, __ATOMIC_SEQ_CST); }
 static bool has_extension(const std::vector<VkExtensionProperties> &es,
                           const char *name) {
   return std::any_of(es.begin(), es.end(),
@@ -909,7 +914,9 @@ static void make_swapchain(Screen &s) {
   // changes then and the swapchain is made again for the new size.)
   {
     int pw = 0, ph = 0;
-    if (s.window && SDL_GetWindowSizeInPixels(s.window, &pw, &ph) && pw > 0 && ph > 0)
+    if (&s == &R.drc && !s.window)
+      extent = {uint32_t(s.width.load()), uint32_t(s.height.load())};
+    else if (s.window && SDL_GetWindowSizeInPixels(s.window, &pw, &ph) && pw > 0 && ph > 0)
       extent = {uint32_t(pw), uint32_t(ph)};
     else if (caps.currentTransform & (VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR |
                                       VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR))
@@ -1008,6 +1015,7 @@ static void make_swapchain(Screen &s) {
 // it a new one when it comes back. Meanwhile nothing is presented (the game keeps running); then
 // the Vulkan surface and swapchain are created again for the window's new native surface.
 static std::atomic<bool> surfaceLost{false}, surfaceRecreate{false};
+#include "android_pad.inc"
 static void recreate_surface(Screen &s) {
   if (!SDL_GetPointerProperty(SDL_GetWindowProperties(s.window),
                               SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr)) {
@@ -1086,7 +1094,10 @@ static void present(Screen &s) {
   // is not shown right now, so the next frame it shows uses the new mode)
   if (s.window && s.swapchain && s.presentWanted != effective_present_mode())
     make_swapchain(s);
-  if (!s.window || !s.visible || s.width <= 0 || s.height <= 0 || !s.scan ||
+#ifdef __ANDROID__
+  if (surfaceLost) return;
+#endif
+  if (!s.surface || !s.visible || s.width <= 0 || s.height <= 0 || !s.scan ||
       !s.scan->image)
     return;
   VkFormatProperties sourceFormat;
@@ -1111,10 +1122,13 @@ static void present(Screen &s) {
     try {
       make_swapchain(s);
     } catch (const std::exception &e) {
-      if (&s != &R.tv)
-        throw;
+      if (&s != &R.tv) {
+        LOG("[dds] lower swapchain unavailable: %s", e.what());
+        s.visible = false;
+        return;
+      }
       LOG("[vulkan] no swapchain (%s); waiting for a new surface", e.what());
-      surfaceLost = true;  // the surface went away while the app is in the background
+      surfaceLost = true; surfaceRecreate = true;
       return;
     }
   }
@@ -1149,7 +1163,8 @@ static void present(Screen &s) {
   }
 #ifdef __ANDROID__
   if (ar == VK_ERROR_SURFACE_LOST_KHR) {
-    surfaceLost = true;
+    if (&s == &R.drc) s.visible = false;
+    else surfaceLost = true;
     return;
   }
 #endif
@@ -1239,8 +1254,10 @@ static void present(Screen &s) {
   if (pr == VK_ERROR_OUT_OF_DATE_KHR)
     s.resize = true;
   else if (pr == VK_SUBOPTIMAL_KHR) {
-  } else if (pr == VK_ERROR_SURFACE_LOST_KHR)
-    surfaceLost = true;
+  } else if (pr == VK_ERROR_SURFACE_LOST_KHR) {
+    if (&s == &R.drc) s.visible = false;
+    else surfaceLost = true;
+  }
   else
     vk_check(pr, "present scan buffer");
 #else
@@ -1337,6 +1354,13 @@ void swap() {
 #else
   const float layerW = float(R.tv.swapExtent.width), layerH = float(R.tv.swapExtent.height);
 #endif
+#ifdef __ANDROID__
+  syncPadSurface();
+  if (R.drc.visible && drcScan && R.drc.surface) {
+    std::lock_guard lock(padLock);
+    padBox = {0,0,float(R.drc.width.load()),float(R.drc.height.load())};
+  }
+#endif
   gfx::PresentPlan plan = gfx::display_plan(
       tvScan, tvScan ? float(tvScan->extent.width) : 0, tvScan ? float(tvScan->extent.height) : 0,
       drcScan, drcScan ? float(drcScan->extent.width) : 0, drcScan ? float(drcScan->extent.height) : 0,
@@ -1345,6 +1369,9 @@ void swap() {
   // the view button's dot: 60 fps chosen (long press), green while drawn, yellow while paused
   if (perf_hint::fps60_chosen())
     plan.button_dot = interp::mode() != 0 ? 1 : 2;
+#endif
+#ifdef __ANDROID__
+  if (gfx::g_has_drc_window) plan.button = {};
 #endif
   set_present_plan(&plan);
   // settings overlay: built once, drawn into the TV window and its present dumps
@@ -1355,8 +1382,23 @@ void swap() {
     sampled[1] = sampled[0] && tvScan && record_signature(1, *tvScan, R.tv.srgb.load());
   }
   present(R.tv);
-  if (plan.drc_window)
-    present(R.drc);
+#ifdef __ANDROID__
+  if (plan.drc_window && !(dds::layout & dds::Pending)) {
+    static dds::SceneCover cover;
+    dds::layout=cover.resolve(dds::layout);
+    const bool freeze=reservePad(dds::layout);
+    static dds::PageSwitch tabs;
+    if(freeze) tabs={};
+    if(!freeze && !tabs.hold(touchLayout,dds::layout)) {
+      present(R.drc);
+      std::lock_guard lock(padLock);
+      touchLayout=dds::layout;
+    }
+    dimPad(freeze);
+  }
+#else
+  if (plan.drc_window) present(R.drc);
+#endif
   // asynchronous presentation: queued like GX2Flush work, the ring's fences retire it (the automatic
   // overlay's signatures are read back right away, so those frames wait; present dumps and captures
   // read back through flush()). Both window hosts: the AppKit host presents to its CAMetalLayers
@@ -1394,7 +1436,7 @@ void swap() {
     }
   }
   set_present_plan(nullptr);
-  std::atomic_ref<uint64_t>(R.frame).fetch_add(1);
+  __atomic_fetch_add(&R.frame, 1, __ATOMIC_SEQ_CST);
   R.completed = R.frame;
   buffer_cache_end_frame();
   report_gpu_timestamps();
@@ -2009,7 +2051,13 @@ static void init_device(std::vector<const char *> extensions,
                "create acquire semaphore");
       vk_check(vkCreateSemaphore(R.device, &si, nullptr, &s->finished),
                "create present semaphore");
+#ifdef __ANDROID__
+      // Create on first present. SDL can lose the startup surface before the
+      // device is ready when the handheld goes to sleep during launch.
+      s->resize = true;
+#else
       make_swapchain(*s);
+#endif
     }
   vk::select_renderer();
   set_graphics_feature_available(GraphicsFeature::Anisotropy,
@@ -2092,8 +2140,7 @@ void init() {
   if (!R.tv.window)
     throw std::runtime_error(SDL_GetError());
 #ifdef __ANDROID__
-  // one surface: the GamePad picture is drawn into it (display_modes.h: picture-in-picture, GamePad
-  // only), never a window of its own
+  // A separate Android Presentation supplies the GamePad surface at swap time.
 #else
   if (!getenv("TPHD_NO_GAMEPAD")) {
     // made hidden: the GamePad screen mode (load_saved_options below) shows it in window mode only;

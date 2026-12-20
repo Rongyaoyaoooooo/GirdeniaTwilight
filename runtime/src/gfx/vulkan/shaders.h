@@ -21,6 +21,7 @@ DescriptorRankPlan make_descriptor_rank_plan(const LatteDecompilerShaderResource
 // Vertex descriptors occupy set 0, pixel descriptors set 1. Device modules are
 // created by the draw backend; this cache owns only translation and SPIR-V.
 struct Shader {
+    bool ddsShadowReceiver = false;
     uint64_t key = 0;
     uint64_t pipelineId = 0;  // equal for shaders with identical SPIR-V and resource mapping
     bool vertex = false;

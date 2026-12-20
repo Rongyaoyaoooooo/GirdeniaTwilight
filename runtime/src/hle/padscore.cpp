@@ -24,7 +24,14 @@ constexpr uint8_t kDevURCC = 31, kDevNone = 253, kFormatURCC = 22;
 
 // A Pro Controller is always on channel 0, as on a Wii U with one switched on: the game's start-up prompt
 // chooses between it and the GamePad, and the keyboard and host controllers act as the chosen one (service).
-bool connected(uint32_t chan) { return chan == 0; }
+bool connected(uint32_t chan) {
+#ifdef __ANDROID__
+    // Built-in dual-screen controls belong to VPAD. Do not advertise a second
+    // controller which will take input away from the touch screen at boot.
+    if (!getenv("TPHD_PRO_CONTROLLER")) return false;
+#endif
+    return chan == 0;
+}
 std::atomic<uint32_t> g_kpad_reads{0};  // KPADReadEx calls since the last logic step
 
 // VPAD button bits (input::PadState) -> Pro Controller (URCC) bits

@@ -1,6 +1,8 @@
 // Libraries the game uses for system integration and online features.
 // Online services (Miiverse, SpotPass, accounts) report "unavailable".
 #include "../crashrec.h"
+#include "../dds_layout.h"
+#include "../dds_front.h"
 #include "../runtime.h"
 #include "../input.h"
 #include "../rumble.h"
@@ -85,6 +87,44 @@ namespace padscore { void count_vpad_read(); }  // hle/padscore.cpp
 HLE(vpad, VPADSetButtonProcMode) {}
 HLE(vpad, VPADEnableGyroZeroPlay) {}
 HLE(vpad, VPADSetGyroZeroPlayParam) {}
+#ifdef __ANDROID__
+#include "../overlay/overlay.h"
+#include <jni.h>
+#include <atomic>
+// Low bits hold current DDS keys, high bits latch rising edges until VPADRead.
+// Consume both in one transaction so a racing release cannot erase a short tap.
+// SDL gamepad sensors don't include the Android device's own IMU.
+static constexpr uint64_t ddsImu=0x4444530000000001ULL;
+extern "C" JNIEXPORT void JNICALL Java_org_girdenia_twilight_DdsMotion_active(JNIEnv*,jclass,jboolean enabled){
+    if(!enabled){motion::controller_gone(ddsImu);return;}
+    auto settings=motion::settings();
+    settings.source=motion::kController;
+    motion::set_settings(settings);
+    const auto applied=motion::settings().tuning;
+    LOG("[gyro] DDS sensitivity x=%.2f y=%.2f",applied.sensitivity_x,applied.sensitivity_y);
+}
+extern "C" JNIEXPORT void JNICALL Java_org_girdenia_twilight_DdsMotion_sample(
+    JNIEnv*,jclass,jlong time,jfloat x,jfloat y,jfloat z,jfloat ax,jfloat ay,jfloat az){
+    const float g[]={x,y,z},a[]={ax,ay,az};
+    motion::controller_sample(ddsImu,uint64_t(time),g,a);
+}
+static std::atomic<uint32_t> ddsButtons{};
+extern "C" JNIEXPORT jint JNICALL Java_org_girdenia_twilight_Front_status(JNIEnv*,jclass,jboolean active){
+    dds::dual.store(active);
+    return dds::front.load();
+}
+extern "C" JNIEXPORT void JNICALL Java_org_girdenia_twilight_Front_start(JNIEnv*,jclass){
+    auto mode=dds::front.load()&15;
+    if(mode==1 || mode==2 || mode==4) ddsButtons.fetch_or(0x80000000u);
+}
+extern "C" JNIEXPORT void JNICALL Java_org_girdenia_twilight_DdsInput_publish(
+        JNIEnv*,jclass,jint keys,jboolean reset) {
+    if (reset) { ddsButtons.store(0); return; }
+    uint32_t held = unsigned(keys) & 0xffff;
+    auto old = ddsButtons.load();
+    while (!ddsButtons.compare_exchange_weak(old, (old&0xffff0000u) | held | ((held&~old)<<16))) {}
+}
+#endif
 HLE(vpad, VPADRead) {
     // (chan, VPADStatus* buf, count, int32* error) -> samples written
     uint32_t chan = arg(c, 0), st = arg(c, 1), count = arg(c, 2), err = arg(c, 3);
@@ -110,6 +150,11 @@ HLE(vpad, VPADRead) {
     static uint32_t last_hold = 0;
     const bool repeat = false;  // (frame interpolation repeated samples; TP HD runs at 30 fps)
     input::PadState p = crashrec::read(0);  // live input, recorded/replayed by crash recovery
+#ifdef __ANDROID__
+    const auto fresh = ddsButtons.fetch_and(0xffffu);
+    if (!input::pro_controller() && !overlay::blocks_input())
+        p.buttons |= (fresh | (fresh>>16)) & 0xffff;
+#endif
     padscore::count_vpad_read();  // which controller the game plays with (hle/pad_choice.h)
     if (input::pro_controller()) {  // GamePad on the table: screen and touch only
         p.buttons = 0;
@@ -132,6 +177,10 @@ HLE(vpad, VPADRead) {
     st32(st + 0x00, hold);
     st32(st + 0x04, hold & ~last_hold);   // trig
     st32(st + 0x08, last_hold & ~hold);   // release
+#ifdef __ANDROID__
+    if ((hold & ~last_hold) & (input::kUp | input::kDown)) dds::layout|=dds::Request;
+    if (dds::blocked.load()) p.touch=false;
+#endif
     last_hold = hold;
     {  // debug: TPHD_PAD_TRACE=path logs each read: logic step, repeated, buttons, trigger
         static FILE* pt = getenv("TPHD_PAD_TRACE") ? fopen(getenv("TPHD_PAD_TRACE"), "w") : nullptr;
