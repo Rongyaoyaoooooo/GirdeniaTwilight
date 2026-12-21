@@ -10,6 +10,14 @@ int main() {
         assert(dds::hit(dds::File|dds::Records,x,y));
         assert(std::abs(y-(165.f+105*i)/540)<.001);
     }
+    for(unsigned source : {dds::FileTV,dds::FilePad}){
+        unsigned f=dds::File|dds::Records|source;
+        dds::SceneCover saveCover;
+        assert(saveCover.resolve(f)==f);
+        float x=316.f/960,y=620.f/720;
+        assert(dds::hit(f,x,y));
+        assert(x*960>262 && x*960<465 && y*540>432 && y*540<480);
+    }
     // The RG DDS area transition keeps reporting opaque paint for the
     // first 27 steps, then switches to the actual fade alpha.
     for(unsigned i=0;i<=100;++i) {

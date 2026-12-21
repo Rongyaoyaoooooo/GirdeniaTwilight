@@ -108,6 +108,7 @@ public final class TwilightActivity extends SDLActivity implements DisplayManage
         super.onDestroy();
     }
     private int scene;
+    private long menuUntil;
     private CollectionCache collection;
     private final Runnable refreshFront=new Runnable(){
         public void run(){
@@ -116,9 +117,14 @@ public final class TwilightActivity extends SDLActivity implements DisplayManage
             scene=bits&15;
             collection.update(bits,mSurface);
             if(scene==6)bits=0;
+            preview.live=collection;
             preview.update(bits);
             pad.front.update(bits);
-            preview.postDelayed(this,scene==0?250:32);
+            // The native fade briefly reports gameplay between collection
+            // and save. Keep following it at display cadence through that gap.
+            long now=android.os.SystemClock.uptimeMillis();
+            if(scene!=0)menuUntil=now+600;
+            preview.postDelayed(this,now<menuUntil?16:250);
         }
     };
     private boolean menuOnTv;
@@ -148,6 +154,7 @@ public final class TwilightActivity extends SDLActivity implements DisplayManage
         if (pad != null) {
             preview.removeCallbacks(refreshFront);
             collection.close();
+            preview.live=null;
             preview.update(0);
             Front.status(false);
             scene=0;

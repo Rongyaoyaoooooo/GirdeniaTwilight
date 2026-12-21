@@ -1,5 +1,6 @@
 // Shader presentation matches Metal's source-grid FXAA and scaling filters.
 #include "dds_layout.h"
+#include "dds_front.h"
 #include "present.h"
 #include "backend.h"
 #include "shaders.h"
@@ -63,9 +64,13 @@ void main() {
  }
  if(params.panel==-1) {
   float edge=params.canvas.x;
-  // Sample only half the margin depth so enlarged button frames never repeat.
-  float boundary=clamp(at.y,edge,1.-edge);
-  at.y=boundary+.5*(boundary-at.y);
+  // The lower bleed is only a few pixels from the animated gold
+  // cursor. Extend the dark border without reflecting controls.
+  if(at.y>1.-edge) {
+   result=vec4(0.,0.,0.,1.);
+   return;
+  }
+  if(at.y<edge) at.y=edge+.5*(edge-at.y);
  }
  if(params.sharp>1.0) {
   vec2 t=at*size-0.5,i=floor(t),f=t-i;
@@ -315,7 +320,13 @@ void compose(VkImage image,VkImageView view,VkImageLayout& layout,VkExtent2D ext
   const bool sourceLinear=q.sourceLinear||srgb_format(q.image->fmt.pixel);
   auto params=present_params(fxaa&&linear,filter,scale,sourceLinear,targetLinear);params.alpha=q.alpha;
 #ifdef __ANDROID__
-  if(q.image==R.tv.scan.get() && (dds::layout&dds::RetainedTV)) {
+  // The file picker lives on the lower panel. Keep its native TV
+  // scan available there, but never expose it behind the upper preview.
+  if(!q.padTarget && q.image==R.tv.scan.get() &&
+     (dds::layout&(dds::File|dds::Title))==dds::File && dds::dual.load()) {
+   params.panel=-2;
+   params.alpha=0;
+  } else if(q.image==R.tv.scan.get() && (dds::layout&dds::RetainedTV)) {
    params.panel=-2;
    // Native live frames already include the first part of the fade.
    const float base=dds::tvBase(dds::layout);
@@ -327,7 +338,7 @@ void compose(VkImage image,VkImageView view,VkImageLayout& layout,VkExtent2D ext
 #endif
   vkCmdPushConstants(cmd,resources.layout,VK_SHADER_STAGE_FRAGMENT_BIT,0,sizeof(params),&params);
 #ifdef __ANDROID__
-  if(q.image==R.drc.scan.get() && q.box.h==float(extent.height) && q.box.w==float(extent.width)) {
+  if(q.padTarget && q.box.h==float(extent.height) && q.box.w==float(extent.width)) {
    float sx=extent.width/960.f,sy=extent.height/720.f;
    params.canvas[0]=extent.width;params.canvas[1]=extent.height;
    params.alpha=(dds::layout&dds::Black)?0.f:1.f-dds::fade(dds::layout)/255.f;
@@ -377,6 +388,12 @@ std::vector<ComposeQuad> screen_quads(Screen& screen,VkExtent2D target,int& filt
   if(&screen==&R.drc) {
    ComposeQuad q;q.image=R.drc.scan.get();q.sourceLinear=R.drc.srgb.load();
 #ifdef __ANDROID__
+   q.padTarget=true;
+   // SAVEGID draws on TV only, whereas file select and manual save have
+   // their own DRC image. Keep the destination geometry independent.
+   if((dds::layout&(dds::FileTV|dds::FilePad|dds::Title))==dds::FileTV && R.tv.scan && R.tv.scan->image){
+      q.image=R.tv.scan.get();q.sourceLinear=R.tv.srgb.load();
+   }
    q.box={0,0,float(target.width),float(target.height)};
 #else
    q.box=gfx::display_layout(float(target.width),float(target.height),float(q.image->extent.width),float(q.image->extent.height));

@@ -1383,7 +1383,10 @@ void swap() {
   }
   present(R.tv);
 #ifdef __ANDROID__
-  if (plan.drc_window && !(dds::layout & dds::Pending)) {
+  // A save dialog is drawn on TV every render pass. Its intermediate
+  // pose is ready even while the inventory GamePad scan is unfinished.
+  const bool tvSave = (dds::layout & (dds::FileTV|dds::FilePad|dds::Title)) == dds::FileTV;
+  if (plan.drc_window && (tvSave || !(dds::layout & dds::Pending))) {
     static dds::SceneCover cover;
     dds::layout=cover.resolve(dds::layout);
     const bool freeze=reservePad(dds::layout);

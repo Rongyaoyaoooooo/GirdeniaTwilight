@@ -8,6 +8,15 @@ icon_dir=out.parent/'entry/res/drawable-nodpi'
 icon_dir.mkdir(parents=True,exist_ok=True)
 Image.open(game/'meta/iconTex.tga').convert('RGB').save(icon_dir/'twilight.png')
 r=game/'content/res/Layout'
+# Use the original crest over the lower stonework of the boot painting.
+from banner.textures import pack as object_pack, decode as object_decode
+crest=next(object_decode(b) for _,b in object_pack(game/'content/res/Object','Title') if b[:4]==b'Gfx2')
+crest=crest.crop(crest.getbbox())
+crest.thumbnail((690,475),Image.Resampling.LANCZOS)
+crest.save(out/'twilight_crest.png')
+boot=Image.open(game/'meta/bootTvTex.tga').convert('RGB')
+w,h=boot.size
+boot.crop((0,int(.746*h),w,h)).resize((1200,172),Image.Resampling.LANCZOS).save(out/'stone.jpg',quality=95)
 def pack(f):
  b=gzip.decompress((r/(f+'.pack.gz')).read_bytes())
  for i in range(struct.unpack_from('>I',b,4)[0]):

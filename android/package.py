@@ -10,7 +10,7 @@ classes=work/'classes'
 classes.mkdir(exist_ok=True)
 src=work/'SDL3-3.4.18/android-project/app/src/main/java'
 run(bt/'aapt2.exe','compile','--dir','entry/res','-o','entry-res.zip')
-run(bt/'aapt2.exe','link','-I',jar,'--min-sdk-version',33,'--target-sdk-version',35,'--version-code',31,'--version-name','0.1.0-dds31','--manifest',root/'AndroidManifest.xml','-o','base.apk','entry-res.zip')
+run(bt/'aapt2.exe','link','-I',jar,'--min-sdk-version',33,'--target-sdk-version',35,'--version-code',38,'--version-name','0.1.0-dds38','--manifest',root/'AndroidManifest.xml','-o','base.apk','entry-res.zip')
 run('javac','--release',17,'-encoding','UTF-8','-cp',jar,'-d',classes,*src.rglob('*.java'),*root.glob('*.java'))
 run('jar','cf','classes.jar','-C',classes,'.')
 run('java','-cp',bt/'lib/d8.jar','com.android.tools.r8.D8','--min-api',33,'--lib',jar,'--output','dex.zip','classes.jar')

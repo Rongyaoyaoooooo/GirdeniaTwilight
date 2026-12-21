@@ -3,6 +3,11 @@
 extern "C" void dds_file_cursor(unsigned slot,unsigned state) {
     dds::selection.store((slot<3?slot:0)|(state<<8));
 }
+static std::atomic<unsigned> saveCursor{0};
+extern "C" void dds_save_cursor(unsigned slot,unsigned state,unsigned choice){
+    dds::choice.store(choice);
+    saveCursor.store((slot&255)|(state<<8));
+}
 #include "../platform/host.h"
 #ifdef __APPLE__
 #include <pthread/qos.h>
@@ -814,28 +819,36 @@ HLE(gx2, GX2SwapScanBuffers) {
         flags=pending|display;
         pending=0;
     } else flags|=dds::Pending|display;
+    const bool saving=(flags&dds::File) && !(display&dds::Title);
+    if(saving){
+        // The save dialog owns the pad even when the movie behind it is black.
+        flags &= ~(dds::Map|dds::Inventory|dds::TvMenu|dds::Request);
+        if(phase!=2 && phase!=3)flags &= ~0xff00u;
+    }
     static bool sawPrompt=false;
     sawPrompt|=dds::prompt;
     dds::prompt=false;
     if(!(flags&dds::Pending)){
-        const unsigned sel=dds::selection.load();
+        const unsigned sel=saving?saveCursor.load():dds::selection.load();
+        if(!saving)dds::storySave=false;
+        else if((sel>>8)==1)dds::storySave=true;
         // During load the title stage lives past the last file-select draw.
         // Its next fade-in belongs to a different scene.
         static bool loading=false;
-        if(flags&dds::File) loading=(sel>>8)==56;
+        if(flags&dds::File) loading=!saving && (sel>>8)==56;
         else if(!(flags&dds::Title) || sawPrompt) loading=false;
-        const unsigned mode=(flags&dds::File)?3:loading?5:(flags&dds::Title)?(sawPrompt?2:1):
+        const unsigned mode=saving?7:(flags&dds::File)?3:loading?5:(flags&dds::Title)?(sawPrompt?2:1):
             !strncmp(name,"S_MV000",7)?4:dds::collection?6:0;
         dds::collection=false;
-        const unsigned value=mode==0?0:mode|(fade<<4)|(sel<<12);
+        const unsigned value=mode==0?0:mode|((saving?dds::fade(flags):fade)<<4)|(sel<<12);
         auto prev=dds::front.exchange(value);
         if((prev^value)&~0xff0u && std::getenv("TPHD_TRACE_DDS"))
-            LOG("[front] %.8s mode=%u slot=%u state=%u fade=%u",name,mode,sel&255,sel>>8,fade);
+            LOG("[front] %.8s mode=%u slot=%u state=%u fade=%u scans=%x choice=%u",name,mode,sel&255,sel>>8,fade,flags>>29,dds::choice.load());
         sawPrompt=false;
     }
     if(flags&dds::File){
         const unsigned state=dds::selection.load()>>8;
-        if(state<=6 || state==15 || state==16 || state==20 || state==56) flags|=dds::Records;
+        if(saving || state<=6 || state==15 || state==16 || state==20 || state==56) flags|=dds::Records;
     }
     const unsigned raw=flags;
     flags=dds::outgoing.frame(flags,phase);

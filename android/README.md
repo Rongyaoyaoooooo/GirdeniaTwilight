@@ -1,6 +1,18 @@
 # GirdeniaTwilight · RG DDS
 
-基于 0r1as/Twilight-Princess-HD-Recomp 的 linux 分支 d7d13d1。应用包名 org.girdenia.twilight，运行时使用 Vulkan 和 SDL3。Android 13 起，arm64-v8a。DDS31 默认保持 30 Hz 逻辑并插值到 60 Hz。
+基于 0r1as/Twilight-Princess-HD-Recomp 的 linux 分支 d7d13d1。应用包名 org.girdenia.twilight，运行时使用 Vulkan 和 SDL3。Android 13 起，arm64-v8a。DDS37 默认保持 30 Hz 逻辑并插值到 60 Hz。
+
+## DDS38 双屏过渡
+
+收藏品底部留黑，避免反射光标。手动存档切换期间保留上屏黑底，下屏继续使用原版存档画面。快速保存时优先检查已加载档的动作缓存，其次检查初始服装动作，仅在与当前画面相符时复用。没有匹配动作且停留时间不足时仍显示静帧。读档图使用 340 毫秒淡入淡出，片头转主菜单时下屏交叉淡化。
+
+## DDS36 加载、存档与耳机
+
+运行 front_assets.py 时需要自备 meta/bootTvTex.tga 和 content/res/Object/Title.pack.gz。启动时下屏使用原版石纹和狼纹。选档、收藏品手存和剧情保存分别识别。牧场后的 SAVEGID 仅在电视画面绘制，Vulkan 将它送到下屏，按原菜单位置解算触点。点选另一项时先移动焦点，再点已选项确认。原版写入和覆盖确认仍由游戏执行。
+
+DDS37 的选档预览按 1.5 秒、45 帧正向循环。初始服装可用本地固定动作。使用初始装备在收藏品页停留约 3 秒后手动保存，在应用 files/collection 目录找到对应的 .png.loop.jpg，复制到本地构建目录的 front/idle.jpg 后再运行 package.py。使用游戏直接输出的图，系统录屏可能包含额外色温变换。其他装备使用实际收藏品画面的完整周期。快进快出时保留静帧。动画和截图保存在应用 files/collection，最多保留 12 份。没有预览的旧存档可在收藏品画面停留约 3 秒，手动存档后更新。装备相符的剧情存档可以继承已加载档的动画。
+
+Android 直接从 AAudio 回调读取 48 kHz 立体声。小批次设备至少预留 10 ms 输出缓冲，大批次设备以一批加 512 帧为目标。游戏内部队列根据设备批次调整。诊断时可用 TPHD_AX_STATS=1 检查队列、欠载和丢弃计数。此处统计不含蓝牙传输或耳机解码。
 
 ## DDS31 桌面与双屏
 
@@ -26,7 +38,7 @@ python android/front_assets.py C:/game-zh C:/tp-work/front C:/fonts/SourceHanSer
 
 front_assets.py 从本机游戏目录里的 content/res/Layout/saveres.pack.gz、LayoutRevo 中的 clctresR 和 main2DR 资源以及可选的开场截图 sunset.png 生成双屏菜单素材，并将思源宋体裁成标题提示用字，上屏选档文字与数字直接取自该版汉化的 Fontjp/rubyres.pack.gz 收藏品标题字库。生成物保留在本地。选档预览只读 save/user/ZTP0N.dat，选择和确认仍由原版菜单处理。
 
-选档时的收藏品页是游戏原版画面的静态预览。进入收藏品页后，程序用 PixelCopy 读取游戏自己的上屏表面，监听存档写入并按存档文件的 SHA-256 在 files/collection 目录缓存对应 PNG。没有匹配画面的存档使用装备格预览。已存在的存档也可以用该存档在收藏品页的 1200×720 原始上屏截图预置同名 PNG。请让应用先创建目录。
+选档时在收藏品截图上叠加对应的待机动作。进入收藏品页后，程序用 PixelCopy 读取游戏自己的上屏表面，监听存档写入并按存档文件的 SHA-256 在 files/collection 目录缓存对应 PNG。没有匹配画面的存档使用装备格预览。已存在的存档也可以用该存档在收藏品页的 1200×720 原始上屏截图预置同名 PNG。请让应用先创建目录。
 
 工作目录的 Twilight.apk 使用本地测试签名。保留 local.jks 用于后续覆盖安装。游戏文件、重编译输出、APK 和签名都只留在本地。
 

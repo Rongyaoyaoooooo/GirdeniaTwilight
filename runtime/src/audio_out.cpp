@@ -2,6 +2,12 @@
 // TPHD_AUDIO_DUMP=file.wav additionally records everything pushed by the game.
 // TPHD_NO_AUDIO=1 skips opening the device (the mix still runs and can be dumped).
 #include "audio_out.h"
+#ifdef __ANDROID__
+#include <aaudio/AAudio.h>
+#include <algorithm>
+#include <thread>
+#include <chrono>
+#endif
 
 #if defined(__APPLE__) && !defined(TPHD_SDL_HOST)
 #include <AudioToolbox/AudioToolbox.h>
@@ -22,7 +28,11 @@ namespace audio {
 namespace {
 
 constexpr int kCapacity = 1 << 15;  // frames (~680 ms)
+#ifdef __ANDROID__
+constexpr int kTarget = kRate * 18 / 1000;
+#else
 constexpr int kTarget = kRate * 40 / 1000;
+#endif
 
 int16_t g_ring[kCapacity * 2];
 std::atomic<uint32_t> g_read{0}, g_write{0};
@@ -31,7 +41,9 @@ std::atomic<bool> g_flush{false};  // consumer skips everything queued
 #if defined(__APPLE__) && !defined(TPHD_SDL_HOST)
 AudioComponentInstance g_unit = nullptr;
 #else
+#ifndef __ANDROID__
 SDL_AudioStream* g_unit = nullptr;
+#endif
 #endif
 
 std::atomic<uint64_t> g_underrun{0}, g_dropped{0};
@@ -66,6 +78,15 @@ void write_wav_header() {
 void pull(int16_t* out,uint32_t frames) {
     uint32_t r = g_read.load(std::memory_order_relaxed), w = g_write.load(std::memory_order_acquire);
     if (g_flush.exchange(false)) r = w;
+#ifdef __ANDROID__
+    // Only the consumer may advance the read pointer. Discard stale sound
+    // after a route change or suspended output, never during normal pacing.
+    const auto goal=uint32_t(target_frames());
+    if(w-r>std::max<uint32_t>(kRate*56/1000,frames+goal+576)){
+        g_dropped+=w-r-frames-goal;
+        r=w-frames-goal;
+    }
+#endif
     uint32_t avail = w - r, n = std::min<uint32_t>(avail, frames);
     for (uint32_t i = 0; i < n; i++) {
         uint32_t idx = (r + i) & (kCapacity - 1);
@@ -92,6 +113,81 @@ void SDLCALL render(void*,SDL_AudioStream* stream,int additional,int) {
 }
 #endif
 
+#ifdef __ANDROID__
+// AX is the sole producer. Let AAudio pull directly from its ring instead
+// of adding SDL's triple buffer, particularly on large A2DP bursts.
+static std::atomic<bool> ready{}, foreground{true};
+static std::atomic<unsigned> routeVersion{};
+static std::atomic<int> target{kTarget};
+static float volume=1.f;
+static aaudio_data_callback_result_t output(AAudioStream*,void*,void* data,int32_t n) {
+    auto out=static_cast<int16_t*>(data);
+    if(!foreground.load())memset(out,0,n*4);
+    else {
+        pull(out,n);
+        if(volume!=1.f)for(int i=0;i<n*2;i++)out[i]=int16_t(out[i]*volume);
+    }
+    return AAUDIO_CALLBACK_RESULT_CONTINUE;
+}
+static void disconnected(AAudioStream*,void*,aaudio_result_t){
+    ++routeVersion;
+    routeVersion.notify_one();
+}
+static bool SDLCALL lifecycle(void*,SDL_Event* e) {
+    if(e->type==SDL_EVENT_WILL_ENTER_BACKGROUND || e->type==SDL_EVENT_DID_ENTER_FOREGROUND){
+        foreground=e->type==SDL_EVENT_DID_ENTER_FOREGROUND;
+        ++routeVersion;
+        routeVersion.notify_one();
+    }
+    return true;
+}
+// Open, close and reconnect on a single owner thread. None of those
+// operations may block the audio callback, the AX thread or Android UI.
+static void routeWorker(){
+    AAudioStream* stream=nullptr;
+    for(;;){
+        unsigned v=routeVersion.load();
+        ready=false;
+        if(stream){
+            AAudioStream_requestStop(stream);
+            AAudioStream_close(stream);
+            stream=nullptr;
+        }
+        g_flush=true;
+        if(!foreground.load()){routeVersion.wait(v);continue;}
+        AAudioStreamBuilder* b=nullptr;
+        auto r=AAudio_createStreamBuilder(&b);
+        if(r==AAUDIO_OK){
+            AAudioStreamBuilder_setUsage(b,AAUDIO_USAGE_GAME);
+            AAudioStreamBuilder_setContentType(b,AAUDIO_CONTENT_TYPE_MUSIC);
+            AAudioStreamBuilder_setSampleRate(b,kRate);
+            AAudioStreamBuilder_setChannelCount(b,2);
+            AAudioStreamBuilder_setFormat(b,AAUDIO_FORMAT_PCM_I16);
+            AAudioStreamBuilder_setPerformanceMode(b,AAUDIO_PERFORMANCE_MODE_LOW_LATENCY);
+            AAudioStreamBuilder_setSharingMode(b,AAUDIO_SHARING_MODE_SHARED);
+            AAudioStreamBuilder_setDataCallback(b,output,nullptr);
+            AAudioStreamBuilder_setErrorCallback(b,disconnected,nullptr);
+            r=AAudioStreamBuilder_openStream(b,&stream);
+            AAudioStreamBuilder_delete(b);
+        }
+        if(r==AAUDIO_OK){
+            const int burst=AAudioStream_getFramesPerBurst(stream);
+            const int size=std::max(480,burst>=768?burst+512:burst*2);
+            int actual=AAudioStream_setBufferSizeInFrames(stream,size);
+            target=std::max(kTarget,burst+240);
+            LOG("[audio] AAudio burst=%d, buffer=%d, target=%d",burst,actual,target.load());
+            r=AAudioStream_requestStart(stream);
+        }
+        if(r!=AAUDIO_OK){
+            LOG("[audio] retry output: %s",AAudio_convertResultToText(r));
+            std::this_thread::sleep_for(std::chrono::milliseconds(600));
+            continue;
+        }
+        ready=true;
+        routeVersion.wait(v);
+    }
+}
+#endif
 }  // namespace
 
 void init() {
@@ -136,6 +232,10 @@ void init() {
         return;
     }
     LOG("[audio] CoreAudio output started (48 kHz stereo)");
+#elif defined(__ANDROID__)
+    if(const char* v=getenv("TPHD_AUDIO_VOLUME"))volume=std::clamp(float(atof(v)),0.f,1.f);
+    SDL_AddEventWatch(lifecycle,nullptr);
+    std::thread(routeWorker).detach();
 #else
     if(!SDL_InitSubSystem(SDL_INIT_AUDIO)){LOG("[audio] SDL audio initialization: %s",SDL_GetError());return;}
     SDL_AudioSpec spec{SDL_AUDIO_S16,2,kRate};
@@ -153,7 +253,11 @@ void push(const int16_t* stereo, int frames) {
         g_dump_frames += frames;
         if (g_dump_frames % kRate < (uint32_t)frames) write_wav_header();  // keep the file valid about once a second
     }
+#ifdef __ANDROID__
+    if (!ready) return;
+#else
     if (!g_unit) return;
+#endif
     uint32_t w = g_write.load(std::memory_order_relaxed), r = g_read.load(std::memory_order_acquire);
     if (w - r + frames > kCapacity) {  // device stalled: drop rather than overwrite
         g_dropped += frames;
@@ -170,11 +274,21 @@ void push(const int16_t* stereo, int frames) {
 uint32_t dump_frames() { return g_dump_frames; }
 
 int buffered_frames() {
+#ifdef __ANDROID__
+    if (!ready) return target.load();
+#else
     if (!g_unit) return kTarget;
+#endif
     return (int)(g_write.load(std::memory_order_acquire) - g_read.load(std::memory_order_acquire));
 }
 
-int target_frames() { return kTarget; }
+int target_frames() {
+#ifdef __ANDROID__
+    return target.load();
+#else
+    return kTarget;
+#endif
+}
 
 void flush() { g_flush = true; }
 

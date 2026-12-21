@@ -151,6 +151,46 @@ HLE(vpad, VPADRead) {
     const bool repeat = false;  // (frame interpolation repeated samples; TP HD runs at 30 fps)
     input::PadState p = crashrec::read(0);  // live input, recorded/replayed by crash recovery
 #ifdef __ANDROID__
+    // Story save has no native touch manager. Move its own focus and only
+    // confirm the already selected item on a fresh tap. Never queue A.
+    static bool touched=false;
+    static int destination=-1;
+    static unsigned previous=0;
+    const unsigned dialog=dds::front.load();
+    const bool story=dds::storySave && (dialog&15)==7;
+    if(!story || p.buttons || overlay::blocks_input())destination=-1;
+    else {
+        const unsigned state=dialog>>20, cursor=(dialog>>12)&255;
+        const float x=p.tx*960, y=p.ty*540;
+        const bool tap=p.touch && !touched;
+        if(state!=49 && state!=50)destination=-1;
+        if(tap && state==49){
+            int row=-1;
+            if(x>205 && x<755)for(int i=0;i<3;++i)
+                if(std::abs(y-(165+105*i))<40)row=i;
+            if(x>510 && x<690 && y>437 && y<472)row=4;
+            if(row>=0 && unsigned(row)==cursor)p.buttons|=input::kA;
+            else destination=row;
+        }
+        if(state==49 && destination>=0 && cursor<=4){
+            if(cursor==unsigned(destination))destination=-1;
+            else if(previous!=dialog)p.buttons|=cursor<unsigned(destination)?input::kDown:input::kUp;
+        }
+        if(tap && (state==1 || state==52) && y>432 && y<480){
+            int choice=(x>262 && x<465)?0:(x>494 && x<696)?1:-1;
+            if(choice>=0){
+                // The guest stores the answer as a boolean (left=yes).
+                if(dds::choice.load()==unsigned(1-choice))p.buttons|=input::kA;
+                else p.buttons|=choice?input::kRight:input::kLeft;
+            }
+        }
+        if(tap && state==8 && ((x>205 && x<755 && y>145 && y<373) ||
+                                     (x>690 && x<807 && y>42 && y<92)))p.buttons|=input::kA;
+        if(tap && y>43 && y<95 && x>735 && x<801 && (state==49 || state==52))p.buttons|=input::kB;
+    }
+    previous=destination<0?0:dialog;
+    touched=p.touch;
+    if(story)p.touch=false;
     const auto fresh = ddsButtons.fetch_and(0xffffu);
     if (!input::pro_controller() && !overlay::blocks_input())
         p.buttons |= (fresh | (fresh>>16)) & 0xffff;

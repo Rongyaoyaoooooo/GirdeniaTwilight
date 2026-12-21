@@ -168,7 +168,7 @@ void draw_wide(Cpu* c, uint32_t pane, uint32_t ctx, uint32_t parent, Saved& save
     }
     if (g_screen==kGamePad && tag==0x4672616d653031ULL && ld64(parent+8)==0x6e5f62617365ULL)
         dds::layout |= dds::Inventory; // Frame01
-    if (tag==0x775f73656c5f3030ULL && ld8(pane+0xa8) && ld8(parent+0xa8)) dds::layout |= dds::File;
+    if (tag==0x775f73656c5f3030ULL && ld8(pane+0xa8) && ld8(parent+0xa8)) dds::layout |= dds::File | (g_screen==kGamePad?dds::FilePad:dds::FileTV);
     if (g_screen==kGamePad && tag==0x6d61707370616365ULL) dds::layout|=dds::Map;
     if (tag==0x7478744c6f6f6bULL) dds::layout|=dds::Pause;
     // Transform a complete prompt (including its shadows) around a fixed
@@ -195,6 +195,20 @@ void draw_wide(Cpu* c, uint32_t pane, uint32_t ctx, uint32_t parent, Saved& save
     if(g_screen==kMenu && tag==id("name_n") && ld64(parent+8)==id("n_all1"))
         scaleGroup(1.12f,62,38);
     if(g_screen==kMenu && (dds::layout & dds::TvMenu)) {
+        // Collection focus is a separate J2D tree. Move its four corner
+        // origins without stretching the strokes, glow or shadows.
+        if(dds::collection && ld64(parent+8)==id("n_all") &&
+           (tag==id("l_d_null") || tag==id("l_u_null") ||
+            tag==id("r_d_null") || tag==id("r_u_null"))) {
+            const float x=ldf32(pane+0x54);
+            const bool button=std::fabs(x)>36.f;
+            for(unsigned offset:{0x54u,0x64u}) {
+                auto addr=pane+offset;
+                saved.push_back({addr,ld32(addr)});
+                float factor=button?1.17f:0.91f;
+                stf32(addr,ldf32(addr)*factor);
+            }
+        }
         const auto group=ld64(parent+8);
         if(tag==id("n_ab") && group==id("n_all2")) scaleGroup(1.22f,650,26);
         if((tag==id("cont_tn1") && group==id("n_all1")) || (tag==id("PICT_001") && group==id("ROOT"))) scaleGroup(1.25f,-73,420);

@@ -28,7 +28,7 @@ static void dimPad(bool dim){
 static bool reservePad(unsigned flags) {
   static int opening=0, closing=0;
   constexpr unsigned pages=dds::Inventory|dds::Map;
-  if(flags&(dds::Title|dds::Pause|dds::Black)) opening=closing=0;
+  if(flags&(dds::File|dds::Title|dds::Pause|dds::Black)) opening=closing=0;
   else if(flags&dds::TvMenu) {
     opening=0;
     closing=24;

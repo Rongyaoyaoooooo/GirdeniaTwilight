@@ -19,7 +19,14 @@ final class Front extends View {
     private final File dir;
     private final byte[] data=new byte[0xe00];
     private int mode,slot=-1,dark,valid,lastState=-1;
-    private long began;
+    private long began,loadExit;
+    private float loadLevel;
+    private long titleBlend,bootClock;
+    private File loadedMotion;
+    private static float ramp(long ms){
+        float v=Math.min(1f,Math.max(0f,ms/340f));
+        return v*v*(3-2*v);
+    }
     Front(Context context,boolean upper){
         super(context);
         top=upper;
@@ -40,7 +47,7 @@ final class Front extends View {
     private void read(int index){
         slot=index;drawnSlot=-1;
         File f=new File(dir,"ZTP0"+index+".dat");
-        valid=0;collection=null;
+        valid=0;collection=strip=null;frames=0;
         if(!f.exists())return;
         try(DataInputStream in=new DataInputStream(new FileInputStream(f))){
             in.readFully(data);
@@ -49,7 +56,20 @@ final class Front extends View {
                 BitmapFactory.Options opts=new BitmapFactory.Options();
                 opts.inMutable=true;
                 collection=BitmapFactory.decodeFile(f0.getAbsolutePath(),opts);
-                if(collection!=null)prepareCollection();
+                if(collection!=null){
+                    prepareCollection();
+                    File anim=CollectionCache.motionFile(f0);
+                    // Fixed native idle cycle for the starting outfit. Later equipment
+                    // uses its own complete capture, never a reversed partial visit.
+                    if(word(0x15)==0x2eff && word(0x17)==0xffff){
+                        strip=art("idle.jpg");
+                        if(strip!=null)frames=CollectionCache.FRAMES;
+                    }
+                    if(strip==null && anim.isFile()){
+                        strip=BitmapFactory.decodeFile(anim.getPath());
+                        if(strip!=null)frames=CollectionCache.FRAMES;
+                    }
+                }
             }
             valid=word(2)>=15 && word(2)<=100 ? 1:-1;
         }catch(IOException e){valid=-1;}
@@ -61,20 +81,64 @@ final class Front extends View {
     void update(int bits){
         int next=bits&15,index=(bits>>12)&255,state=bits>>>20;
         int alpha=(bits>>4)&255;
-        if(top ? next!=3 : (next==3 || next==0))next=0;
+        if(next!=0)starting=false;
+        if(!top && starting && next==0)next=8;
+        boolean saving=next==7;
+        if(top && next==3 && state==56 && index<3)loadedSlot=index;
+        if(top && next==3 && index>2)index=0;
+        if(top && mode==3 && next==5 && slot>=0 && slot<3){
+            loadedSlot=slot;
+            loadedMotion=valid==1?CollectionCache.motionFile(new File(dir.getParentFile().getParentFile(),
+                    "collection/"+CollectionCache.filename(data))):null;
+        }
+        if(top != (next==3 || saving))next=0;
+        if(!top && mode==5 && next==0 && isAttachedToWindow()){
+            long now=SystemClock.uptimeMillis();
+            if(loadExit==0){loadExit=now;loadLevel=ramp(now-began);}
+            if(now-loadExit<340){invalidate();return;}
+        }
+        loadExit=0;
+        if(saving && top && (mode!=7 || slot!=index)){
+            if(mode==7 && collection!=null){
+                slot=index;drawnSlot=-1;
+            }else if(live!=null && live.current()!=null){
+                collection=live.current().copy(Bitmap.Config.ARGB_8888,true);
+                mode=7;setVisibility(VISIBLE);began=SystemClock.uptimeMillis();prepareCollection();
+                strip=live.motion();frames=live.count();
+                if(frames==0){
+                    // Fast save before a full cycle was sampled. Compare the
+                    // actual portrait so an outfit change never uses stale gear.
+                    Bitmap idle=loadedMotion!=null && loadedMotion.isFile()?
+                        BitmapFactory.decodeFile(loadedMotion.getPath()):null;
+                    if(!matchesPortrait(idle))idle=art("idle.jpg");
+                    if(matchesPortrait(idle)){
+                        strip=idle;frames=CollectionCache.FRAMES;
+                    }
+                }
+                valid=1;slot=index;drawnSlot=-1;
+            }else {
+                // Story saves belong to the active game, never the slot being overwritten.
+                read(loadedSlot);
+                slot=index;
+                if(live!=null)live.source(data,valid==1);
+            }
+        }
         if(next==0){
-            if(mode!=0){setVisibility(GONE);mode=0;slot=-1;collection=null;}
+            if(mode!=0){setVisibility(GONE);mode=0;slot=-1;collection=strip=null;frames=0;}
             if(bits==0 && !art.isEmpty()){art.clear();drawnSlot=-1;}
             return;
         }
-        if(top && (slot!=index || (state==3 && lastState!=3 && lastState!=4)))read(index);
+        if(top && !saving && (slot!=index || (state==3 && lastState!=3 && lastState!=4)))read(index);
         lastState=state;
         if(top && mode==next && dark==alpha && valid==1 && !isDirty()){
             // A change of cursor still needs a new frame.
             if(drawnSlot==slot)return;
         }
         if(next!=mode){
-            began=SystemClock.uptimeMillis();
+            long now=SystemClock.uptimeMillis();
+            titleBlend=!top && (mode==1 || mode==8) && next==2?now:0;
+            if(titleBlend!=0)bootClock=began;
+            if(!(mode==8 && next==1))began=now;
             setVisibility(VISIBLE);
         }
         mode=next;dark=alpha;
@@ -148,7 +212,33 @@ final class Front extends View {
             }
         }
     }
-    private Bitmap collection;
+    CollectionCache live;
+    private Bitmap collection,strip;
+    private int frames;
+    private static boolean starting=true;
+    private boolean matchesPortrait(Bitmap idle){
+        if(idle==null || collection==null || idle.getWidth()<292 || idle.getHeight()<458)return false;
+        int error=0,n=0;
+        for(int y=105;y<435;y+=10)for(int x=83;x<210;x+=10){
+            int a=collection.getPixel(454+x,195+y),b=idle.getPixel(x,y);
+            error+=Math.abs(Color.red(a)-Color.red(b))+Math.abs(Color.green(a)-Color.green(b))
+                +Math.abs(Color.blue(a)-Color.blue(b));
+            n++;
+        }
+        return error<3*n*18;
+    }
+    private void animate(Canvas c){
+        if(strip==null || frames<2)return;
+        int k=(int)(((SystemClock.uptimeMillis()-began)%CollectionCache.PERIOD_MS)
+                    *frames/CollectionCache.PERIOD_MS);
+        p.setColor(Color.WHITE);
+        // Keep the saved sword and shield slots above the portrait intact.
+        c.save();
+        c.clipRect(454,238,746,653);
+        c.drawBitmap(strip,CollectionCache.cell(k),CollectionCache.BODY,p);
+        c.restore();
+        postInvalidateOnAnimation();
+    }
     // File previews reuse the collection render, without its active menu cursor.
     // Restore only the gold corner strokes, keeping the bag and the grey slot.
     private void clearWalletFocus(){
@@ -160,7 +250,7 @@ final class Front extends View {
         int[] clean=a.clone();
         for(int y=2;y<h-2;y++)for(int x=2;x<w-2;x++){
             int dx=Math.abs(l+x-118),dy=Math.abs(t+y-488);
-            if(dx<20 || dy<20 || (dx<37 && dy<37))continue;
+            if(dx<20 || dy<20 || (dx<34 && dy<34))continue;
             int col=a[y*w+x];
             if(Color.red(col)<125 || Color.green(col)<103 || Color.green(col)-Color.blue(col)<42)continue;
             for(int j=y-2;j<=y+2;j++)for(int i=x-2;i<=x+2;i++){
@@ -218,6 +308,17 @@ final class Front extends View {
     private void prepareCollection(){
         if(collection.getWidth()!=1200 || collection.getHeight()!=720)return;
         clearWalletFocus();
+        // Reopening collection can leave the focus on Save or Options.
+        // Remove only the gold tips that cross into the row above.
+        for(int x0:new int[]{74,369,790,1088}){
+            for(int y=609;y<630;y++)for(int x=x0;x<x0+36;x++){
+                int color=collection.getPixel(x,y);
+                if(Color.red(color)>95 && Color.green(color)-Color.blue(color)>40){
+                    int adjacent=x+(x0==74 || x0==790?18:-18);
+                    collection.setPixel(x,y,collection.getPixel(adjacent,y));
+                }
+            }
+        }
         restore("backdrop_br.png",600,360,735,422,1190,635,16,.90f);
         restore("backdrop_tr.png",600,22.5f,994,49,1210,166,15,1);
         restore("backdrop_bl.png",0,360,72,619,408,701,4,1);
@@ -229,6 +330,12 @@ final class Front extends View {
         Rect line=new Rect(462,655,465,663);
         c.drawBitmap(collection,line,new Rect(0,655,465,663),p);
         c.drawBitmap(collection,line,new Rect(747,655,1200,663),p);
+        animate(c);
+        if(mode==7){
+            if(slot<3)heading(c,"旅程记录"+"一二三".charAt(slot),779,490,38,38,0xff80511d);
+            else heading(c,"返回",779,490,38,38,0xff80511d);
+            return;
+        }
         heading(c,"旅程记录"+"一二三".charAt(slot),779,454,38,38,0xff80511d);
         rupees(c,849,547,true);
         int n=word(2)/5;
@@ -238,14 +345,15 @@ final class Front extends View {
     private static final String[] gear={"im_kinobou_48","tt_kokirinoken_s3_tc","ni_mastersword_48",
         "ni_kinotate_48","ttdelunotate_s3_tc","ni_hairianotate_48","tt_itumonofuku_s3tc",
         "ni_zouranofuku_48","ni_magicarmor_48"};
-    private int drawnSlot=-1;
+    private int loadedSlot,drawnSlot=-1;
     private void record(Canvas c,float t){
         drawnSlot=slot;
         if(valid==1 && collection!=null){original(c);return;}
         c.drawColor(0xff12100b);
         image(c,"back1.png",0,0,601,720);
         c.save();c.translate(1200,0);c.scale(-1,1);image(c,"back1.png",0,0,600,720);c.restore();
-        heading(c,"旅程记录"+"一二三".charAt(slot),483,65,47,47,0xffffeb9b);
+        if(slot<3)heading(c,"旅程记录"+"一二三".charAt(slot),483,65,47,47,0xffffeb9b);
+        else heading(c,"返回",553,65,47,47,0xffffeb9b);
         rule(c,600,139,382);
         if(valid<=0){
             emblem(c,600,298,t);
@@ -266,12 +374,49 @@ final class Front extends View {
         }
         rule(c,600,650,296);
     }
+    // Continue the lower edge of the original boot art into the second panel.
+    private void boot(Canvas c,float time){
+        c.drawColor(0xff161419);
+        Bitmap stone=art("stone.jpg");
+        if(stone!=null){
+            BitmapShader shader=new BitmapShader(stone,Shader.TileMode.MIRROR,Shader.TileMode.MIRROR);
+            Matrix m=new Matrix();m.setScale(.8f,-.8f);shader.setLocalMatrix(m);
+            p.setColor(Color.WHITE);p.setShader(shader);c.drawRect(0,0,960,720,p);p.setShader(null);
+        }
+        fill(c,new LinearGradient(0,0,0,720,new int[]{0x00171821,0xdc161419,0xa907141a,0xfe090909},
+                new float[]{0,.24f,.61f,1},Shader.TileMode.CLAMP));
+        image(c,"twilight_crest.png",145,108,670,462);
+        for(int i=0;i<39;i++){
+            float k=(time*(22+i%18)+i*123)%708;
+            int a=(int)(165*Math.sin(k*Math.PI/708));
+            p.setColor(i%4==0?0xff60ece0:0xffebbd65);p.setAlpha(a);
+            float x=15+(i*257)%925,y=720-k,r=2+i%5;
+            c.drawRect(x,y,x+r,y+r,p);
+        }
+        postInvalidateDelayed(40);
+    }
     @Override protected void onDraw(Canvas c){
         if(mode==0)return;
-        if(mode==5){c.drawColor(Color.BLACK);return;}
         c.scale(getWidth()/(top?1200f:960f),getHeight()/720f);
         float t=(SystemClock.uptimeMillis()-began)*.001f;
-        if(top)record(c,t);else dusk(c,t);
-        if(dark!=0)c.drawColor(dark<<24);
+        if(top)record(c,t);
+        else if(mode==8 || mode==1 || mode==5)boot(c,t);
+        else if(mode==2 && titleBlend!=0){
+            long now=SystemClock.uptimeMillis();
+            float mix=ramp(now-titleBlend);
+            if(mix<1){
+                boot(c,(now-bootClock)*.001f);
+                int layer=c.saveLayerAlpha(0,0,960,720,Math.round(255*mix));
+                dusk(c,t);
+                c.restoreToCount(layer);
+                postInvalidateOnAnimation();
+            }else {titleBlend=0;dusk(c,t);}
+        }else dusk(c,t);
+        if(mode==5){
+            long now=SystemClock.uptimeMillis();
+            float light=loadExit==0?ramp(now-began):loadLevel*(1-ramp(now-loadExit));
+            c.drawColor(Math.round(255*(1-light))<<24);
+            if(light<1)postInvalidateOnAnimation();
+        }else if(dark!=0)c.drawColor(dark<<24);
     }
 }

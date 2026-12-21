@@ -27,6 +27,7 @@ struct StageDisplay {
 };
 constexpr unsigned fade(unsigned flags) { return (flags>>8)&255u; }
 constexpr unsigned Records=1u<<28;
+constexpr unsigned FileTV=1u<<29, FilePad=1u<<30;
 constexpr unsigned Black=1u<<16;
 constexpr unsigned Retained=1u<<17;
 // GamePad disappears before the live camera stops. Keep its page while
